@@ -377,6 +377,26 @@ Un audit complet et rigoureux a été exécuté sur l'ensemble de l'application 
   - **Navigation fluide :** Fermeture automatique du tiroir latéral mobile dès qu'un clic sur la console SaaS est enregistré.
   - **Mode replié desktop :** Centrage parfait de l'icône bouclier avec infobulle dédiée `Console SaaS (Super Admin)`.
 
+### 21. Module Retours, Annulations, Remboursements & Garde-fous Anti-Fraude (Offline-First)
+- **Annulation Totale & Retour Partiel (`SaleReturnModal.tsx`) :**
+  - Support complet de l'annulation intégrale d'un ticket et du retour partiel d'un ou plusieurs articles avec calcul automatique du montant remboursable et conservation immuable de la vente d'origine (`sale_status` : `completed | partially_returned | returned | cancelled`).
+  - **Gestion physique en 3 états par article :**
+    1. **Intact :** Réintégration automatique dans le stock vendable (`products.stock`) et dans le lot FEFO d'origine (`product_batches`).
+    2. **Endommagé :** Transfert vers un compteur séparé de stock défectueux (`products.defective_stock`) sans polluer le stock vendable au POS.
+    3. **Non récupérable :** Aucune remise en stock (perte constatée).
+- **Remboursements Immédiats & Différés + Impact Caisse X/Z :**
+  - Distinction entre **remboursement immédiat** (*Espèces*, *Mobile Money*, *Carte*) et **remboursement différé** (enregistré comme somme due au client jusqu'à son règlement via `settle_deferred_refund_atomic`).
+  - Déduction automatique des sorties d'espèces du tiroir-caisse attendu (`expectedCashInDrawer`) dans les **Rapports X et Z**, et recalcul du **CA Net** (`total - returnedAmount`).
+- **6 Garde-fous Anti-Fraude Caissiers :**
+  1. Verrouillage par défaut (`allow_cashier_returns = false` dans `/settings`).
+  2. Périmètre restreint : un caissier autorisé ne peut traiter que les ventes de sa session de caisse ouverte en cours.
+  3. Double plafond configurable : plafond par opération (`cashier_refund_limit`), plafond cumulé par session (`cashier_daily_refund_limit`) et nombre maximal de retours par shift (`cashier_max_returns_per_session`).
+  4. **Code PIN Gérant** haché en SHA-256 (`manager_approval_pin_hash`) exigé pour tout dépassement de plafond ou pour tout article déclaré *Endommagé* / *Non récupérable*.
+  5. Justification écrite obligatoire (`>= 3` caractères) + alerte visuelle sur le tableau de bord du Gérant.
+  6. Immuabilité financière absolue en base (`REVOKE UPDATE, DELETE` sur `sale_returns`, `sale_return_items`, `sale_refund_payouts` + journalisation automatique dans `audit_logs`).
+- **Conformité Offline-First (`migration_returns_refunds.sql`, `offlineDb.ts`, `syncEngine.ts`) :**
+  - Opérations `PROCESS_SALE_RETURN` et `SETTLE_DEFERRED_REFUND` persistées dans l'`outbox` IndexedDB avec `idempotencyKey` UUIDv4, ordre causal strict, *Pending Outbox Shield*, et suite de tests dédiée (`tests/05-returns-refunds-antifraud.test.ts`).
+
 ---
 
 ## 💼 Modèles d'Exploitation Commerciale
@@ -427,6 +447,9 @@ Un audit complet et rigoureux a été exécuté sur l'ensemble de l'application 
 | `tests/02-conflicts-auth-errors.test.ts` | Scénarios 4 à 6 : expiration JWT `auth_paused`, conflits OCC `VERSION_MISMATCH` (`keep_server` / `force_local`) et quarantaine erreurs |
 | `tests/03-isolation-rbac-quota-backup.test.ts` | Scénarios 8 à 10 : isolation multi-tenant `userId:storeId`, RBAC caissier, quota IndexedDB et sauvegarde JSON signée `fnv64` |
 | `tests/04-concurrency-causal-pwa.test.ts` | Scénarios 7, 11 et 12 : verrous multi-onglets, anti-double-clic, coalescence, UUIDv4, ordre causal strict et configuration PWA |
+| `tests/05-returns-refunds-antifraud.test.ts` | Scénario 13 : retours/annulations 3 états, remboursement différé, caisse X/Z, idempotence et outbox hors-ligne |
+| `src/components/sales/SaleReturnModal.tsx` | Modale Mobile-First de retour partiel / annulation totale avec 3 états physiques et validation PIN Gérant |
+| `migration_returns_refunds.sql` | Migration SQL Supabase (tables immuables `sale_returns`, `sale_return_items`, `sale_refund_payouts`, anti-fraude & RPC atomiques) |
 | `src/app/reset-password/page.tsx` | Page de réinitialisation sécurisée du mot de passe |
 | `src/app/debts/page.tsx` | Carnet de crédits, historique des versements, quittances PDF et relances WhatsApp Togo |
 | `src/components/pos/CashRegisterSessionModal.tsx` | Gestion des ouvertures et clôtures de caisse (Rapports X et Z) |

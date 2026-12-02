@@ -549,6 +549,7 @@ async function executeOutboxItem(
       }
 
       case "RECORD_DEBT_PAYMENT": {
+        // ... existing handler
         const dp = item.payload as {
           id: string;
           saleId: string;
@@ -599,6 +600,95 @@ async function executeOutboxItem(
           ];
         }
         return classified;
+      }
+
+      case "PROCESS_SALE_RETURN": {
+        const ret = item.payload as {
+          id: string;
+          saleId: string;
+          returnType: "full_cancel" | "partial_return";
+          reason: string;
+          refundMode: "immediate" | "deferred";
+          refundMethod?: "cash" | "mobile_money" | "card" | null;
+          sessionId?: string | null;
+          cashierName?: string | null;
+          managerApproved?: boolean;
+          managerPinHash?: string | null;
+          items: Array<{
+            id: string;
+            saleItemId: string;
+            quantity: number;
+            unitMultiplier?: number;
+            totalRefund: number;
+            condition: "intact" | "damaged" | "unrecoverable";
+          }>;
+        };
+        const { data: rpcRes, error: rpcErr } = await withNetworkTimeout(
+          supabase.rpc("process_sale_return_atomic", {
+            p_store_id: storeId,
+            p_return_id: ret.id || item.entityId,
+            p_sale_id: ret.saleId,
+            p_return_type: ret.returnType,
+            p_reason: ret.reason,
+            p_refund_mode: ret.refundMode,
+            p_refund_method: ret.refundMethod || null,
+            p_items: ret.items || [],
+            p_session_id: ret.sessionId || null,
+            p_cashier_name: ret.cashierName || null,
+            p_manager_approved: Boolean(ret.managerApproved),
+            p_manager_pin_hash: ret.managerPinHash || null,
+          }),
+          8000
+        );
+
+        if (!rpcErr) {
+          const resObj = rpcRes as { success?: boolean; conflict?: boolean; reason?: string; message?: string } | null;
+          if (resObj && resObj.conflict) {
+            return {
+              kind: "conflict",
+              conflictData: {
+                code: resObj.reason || "RETURN_CONFLICT",
+                message: resObj.message || "Conflit lors du traitement du retour.",
+                localPayload: ret,
+                detectedAt: new Date().toISOString(),
+                resolutionOptions: ["keep_server", "dismiss"],
+              },
+            };
+          }
+          reportNetworkSuccess(Date.now() - t0);
+          return { kind: "success" };
+        }
+        return classifyThrownOrReturnedError(rpcErr);
+      }
+
+      case "SETTLE_DEFERRED_REFUND": {
+        const payout = item.payload as {
+          id: string;
+          returnId: string;
+          amount: number;
+          paymentMethod: "cash" | "mobile_money" | "card";
+          sessionId?: string | null;
+          cashierName?: string | null;
+          note?: string | null;
+        };
+        const { error: rpcErr } = await withNetworkTimeout(
+          supabase.rpc("settle_deferred_refund_atomic", {
+            p_store_id: storeId,
+            p_payout_id: payout.id || item.entityId,
+            p_return_id: payout.returnId,
+            p_amount: payout.amount,
+            p_payment_method: payout.paymentMethod || "cash",
+            p_session_id: payout.sessionId || null,
+            p_cashier_name: payout.cashierName || null,
+            p_note: payout.note || null,
+          }),
+          7000
+        );
+        if (!rpcErr) {
+          reportNetworkSuccess(Date.now() - t0);
+          return { kind: "success" };
+        }
+        return classifyThrownOrReturnedError(rpcErr);
       }
 
       case "ADD_CUSTOMER": {
@@ -1129,6 +1219,26 @@ function hasUnresolvedPrerequisite(
   blockerIds: Set<string>,
   pendingByEntity: Map<string, OutboxItem[]>
 ): boolean {
+  // Si un retour référence une vente encore non synchronisée ou bloquée
+  if (item.opType === "PROCESS_SALE_RETURN") {
+    const ret = item.payload as { saleId?: string };
+    if (ret?.saleId) {
+      const blockers = pendingByEntity.get(`sale:${ret.saleId}`) || [];
+      if (blockers.some((b) => b.id !== item.id && blockerIds.has(b.id))) {
+        return true;
+      }
+    }
+  }
+  // Si un règlement de remboursement différé dépend d'un PROCESS_SALE_RETURN bloqué
+  if (item.opType === "SETTLE_DEFERRED_REFUND") {
+    const p = item.payload as { returnId?: string };
+    if (p?.returnId) {
+      const blockers = pendingByEntity.get(`sale_return:${p.returnId}`) || [];
+      if (blockers.some((b) => b.id !== item.id && blockerIds.has(b.id))) {
+        return true;
+      }
+    }
+  }
   // Si un remboursement de dette référence une vente encore non synchronisée ou bloquée
   if (item.opType === "RECORD_DEBT_PAYMENT") {
     const dp = item.payload as { saleId?: string };
@@ -2416,6 +2526,49 @@ export async function pullStoreIncrementalDelta(params: {
                 ],
           };
         });
+        break;
+      }
+      case "PROCESS_SALE_RETURN": {
+        const ret = op.payload as {
+          id: string;
+          saleId: string;
+          returnType: "full_cancel" | "partial_return";
+          totalReturnAmount: number;
+          reason: string;
+          createdAt: string;
+          items?: Array<{
+            productId: string;
+            quantity: number;
+            unitMultiplier?: number;
+            quantityReference?: number;
+            condition: "intact" | "damaged" | "unrecoverable";
+          }>;
+        };
+        mergedSales = mergedSales.map((ms) => {
+          if (ms.id !== ret.saleId) return ms;
+          const nextReturned = Math.min(ms.total, (ms.returnedAmount || 0) + (ret.totalReturnAmount || 0));
+          return {
+            ...ms,
+            returnedAmount: nextReturned,
+            saleStatus:
+              ret.returnType === "full_cancel"
+                ? "cancelled"
+                : nextReturned >= Math.max(0, ms.total - 0.01)
+                ? "returned"
+                : "partially_returned",
+            cancelledAt: ret.returnType === "full_cancel" ? ret.createdAt : ms.cancelledAt,
+            cancelReason: ret.returnType === "full_cancel" ? ret.reason : ms.cancelReason,
+          };
+        });
+        for (const it of ret.items || []) {
+          if (it.condition === "intact" && it.productId && it.productId !== "custom-credit") {
+            const refQty = Number(it.quantityReference) || Number(it.quantity) * (Number(it.unitMultiplier) || 1);
+            stockAdjustments.set(
+              it.productId,
+              (stockAdjustments.get(it.productId) || 0) + refQty
+            );
+          }
+        }
         break;
       }
       case "ADD_PRODUCT":

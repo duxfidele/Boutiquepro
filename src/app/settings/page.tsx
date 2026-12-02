@@ -2,7 +2,7 @@
 import SubscriptionModal from "@/components/subscription/SubscriptionModal";
 
 import React, { useState, useEffect, useRef } from "react";
-import { useStore } from "@/context/StoreContext";
+import { hashPinSha256, useStore } from "@/context/StoreContext";
 import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabase";
 import Link from "next/link";
@@ -55,6 +55,11 @@ export default function SettingsPage() {
   const [phone, setPhone] = useState(state.settings.phone || "");
   const [managerName, setManagerName] = useState(state.settings.managerName || user?.user_metadata?.full_name || "Fr Fidèle");
   const [allowNegativeStock, setAllowNegativeStock] = useState<boolean>(state.settings.allowNegativeStock ?? false);
+  const [allowCashierReturns, setAllowCashierReturns] = useState<boolean>(state.settings.allowCashierReturns ?? false);
+  const [cashierRefundLimit, setCashierRefundLimit] = useState<string>(String(state.settings.cashierRefundLimit ?? 0));
+  const [cashierDailyRefundLimit, setCashierDailyRefundLimit] = useState<string>(String(state.settings.cashierDailyRefundLimit ?? 0));
+  const [cashierMaxReturnsPerSession, setCashierMaxReturnsPerSession] = useState<string>(String(state.settings.cashierMaxReturnsPerSession ?? 3));
+  const [managerPinInput, setManagerPinInput] = useState<string>("");
   const [saved, setSaved] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [showSubModal, setShowSubModal] = useState(false);
@@ -84,6 +89,10 @@ export default function SettingsPage() {
     setPhone(state.settings.phone || "");
     setManagerName(state.settings.managerName || user?.user_metadata?.full_name || "Fr Fidèle");
     setAllowNegativeStock(Boolean(state.settings.allowNegativeStock));
+    setAllowCashierReturns(Boolean(state.settings.allowCashierReturns));
+    setCashierRefundLimit(String(state.settings.cashierRefundLimit ?? 0));
+    setCashierDailyRefundLimit(String(state.settings.cashierDailyRefundLimit ?? 0));
+    setCashierMaxReturnsPerSession(String(state.settings.cashierMaxReturnsPerSession ?? 3));
   }, [state.settings, user]);
 
   // Compression automatique du logo pour éviter de saturer le quota du navigateur ou de Supabase
@@ -238,6 +247,10 @@ export default function SettingsPage() {
   const handleSave = async () => {
     setIsSaving(true);
     try {
+      const nextPinHash = managerPinInput.trim()
+        ? await hashPinSha256(managerPinInput.trim())
+        : state.settings.managerApprovalPinHash;
+
       await dispatch({
         type: "UPDATE_SETTINGS",
         payload: {
@@ -249,9 +262,16 @@ export default function SettingsPage() {
           country,
           email,
           phone,
-          allowNegativeStock
+          allowNegativeStock,
+          allowCashierReturns,
+          cashierRefundLimit: parseFloat(cashierRefundLimit) || 0,
+          cashierDailyRefundLimit: parseFloat(cashierDailyRefundLimit) || 0,
+          cashierMaxReturnsPerSession: parseInt(cashierMaxReturnsPerSession, 10) || 3,
+          requireReturnReason: true,
+          ...(nextPinHash ? { managerApprovalPinHash: nextPinHash } : {}),
         }
       });
+      setManagerPinInput("");
       if (managerName.trim()) {
         try {
           await supabase.auth.updateUser({
@@ -496,6 +516,90 @@ export default function SettingsPage() {
                 }`}
               />
             </button>
+          </div>
+        </div>
+
+        {/* Gouvernance des Retours, Annulations & Anti-Fraude */}
+        <div className="pt-4 border-t border-border/40 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-xl border bg-rose-500/5 border-rose-500/20">
+            <div className="space-y-1">
+              <label htmlFor="allowCashierReturns" className="text-sm font-bold cursor-pointer select-none">
+                Autoriser les caissiers à effectuer des retours & annulations
+              </label>
+              <p className="text-xs text-muted-foreground max-w-xl">
+                Désactivé par défaut (anti-fraude) : seul le Gérant peut annuler une vente. Si activé, le caissier reste limité à sa session en cours, aux plafonds ci-dessous, et ne peut pas déclarer seul un article endommagé/irrécupérable.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={allowCashierReturns}
+              id="allowCashierReturns"
+              onClick={() => setAllowCashierReturns(!allowCashierReturns)}
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                allowCashierReturns ? "bg-rose-600" : "bg-muted-foreground/30"
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                  allowCashierReturns ? "translate-x-5" : "translate-x-0"
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-muted-foreground mb-1">
+                Plafond / opération ({currency})
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={cashierRefundLimit}
+                onChange={(e) => setCashierRefundLimit(e.target.value)}
+                placeholder="0 = PIN requis"
+                className="w-full rounded-xl border border-border bg-background px-3 py-2 text-sm font-medium"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-muted-foreground mb-1">
+                Plafond cumulé / session ({currency})
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={cashierDailyRefundLimit}
+                onChange={(e) => setCashierDailyRefundLimit(e.target.value)}
+                placeholder="0 = illimité"
+                className="w-full rounded-xl border border-border bg-background px-3 py-2 text-sm font-medium"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-muted-foreground mb-1">
+                Nb max de retours / session
+              </label>
+              <input
+                type="number"
+                min={1}
+                value={cashierMaxReturnsPerSession}
+                onChange={(e) => setCashierMaxReturnsPerSession(e.target.value)}
+                className="w-full rounded-xl border border-border bg-background px-3 py-2 text-sm font-medium"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-muted-foreground mb-1">
+                Code PIN Gérant {state.settings.managerApprovalPinHash ? "(Configuré ✓)" : "(Optionnel)"}
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                value={managerPinInput}
+                onChange={(e) => setManagerPinInput(e.target.value)}
+                placeholder={state.settings.managerApprovalPinHash ? "Nouveau PIN pour modifier" : "Ex : 1234"}
+                className="w-full rounded-xl border border-border bg-background px-3 py-2 text-sm font-medium"
+              />
+            </div>
           </div>
         </div>
 

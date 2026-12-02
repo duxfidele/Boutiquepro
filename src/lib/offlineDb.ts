@@ -46,6 +46,8 @@ export type OutboxOperationType =
   | "COMPLETE_SALE"
   | "CONVERT_QUOTE_TO_SALE"
   | "RECORD_DEBT_PAYMENT"
+  | "PROCESS_SALE_RETURN"
+  | "SETTLE_DEFERRED_REFUND"
   | "ADD_CUSTOMER"
   | "ADD_PRODUCT"
   | "UPDATE_PRODUCT"
@@ -72,6 +74,8 @@ export type OutboxEntityType =
   | "cash_session"
   | "sale"
   | "debt_payment"
+  | "sale_return"
+  | "sale_refund_payout"
   | "customer"
   | "product"
   | "product_batch"
@@ -306,6 +310,8 @@ const OP_PRIORITY: Record<OutboxOperationType, number> = {
   COMPLETE_SALE: 40,
   CONVERT_QUOTE_TO_SALE: 40,
   RECORD_DEBT_PAYMENT: 50,
+  PROCESS_SALE_RETURN: 50,
+  SETTLE_DEFERRED_REFUND: 55,
   CLOSE_CASH_SESSION: 60,
   ADD_EXPENSE: 70,
   UPDATE_EXPENSE: 70,

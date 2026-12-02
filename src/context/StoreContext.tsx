@@ -78,6 +78,7 @@ export interface Product {
   price: number;
   cost: number;
   stock: number;
+  defectiveStock?: number;
   minStock: number;
   image: string;
   createdAt: string;
@@ -215,6 +216,57 @@ export interface SaleItem {
   expiryDate?: string;
 }
 
+export type ReturnItemCondition = "intact" | "damaged" | "unrecoverable";
+
+export interface SaleReturnItem {
+  id: string;
+  returnId: string;
+  saleItemId: string;
+  productId: string;
+  productName: string;
+  quantity: number;
+  unitName?: string;
+  unitMultiplier?: number;
+  quantityReference: number;
+  unitPrice: number;
+  totalRefund: number;
+  condition: ReturnItemCondition;
+  batchId?: string | null;
+}
+
+export interface SaleReturn {
+  id: string;
+  storeId: string;
+  saleId: string;
+  returnType: "full_cancel" | "partial_return";
+  totalReturnAmount: number;
+  reason: string;
+  refundMode: "immediate" | "deferred";
+  refundMethod?: "cash" | "mobile_money" | "card" | null;
+  refundStatus: "completed" | "pending";
+  amountRefunded: number;
+  sessionId?: string | null;
+  createdBy?: string | null;
+  cashierName?: string | null;
+  managerApproved: boolean;
+  createdAt: string;
+  updatedAt?: string;
+  items: SaleReturnItem[];
+}
+
+export interface SaleRefundPayout {
+  id: string;
+  storeId: string;
+  returnId: string;
+  amount: number;
+  paymentMethod: "cash" | "mobile_money" | "card";
+  sessionId?: string | null;
+  paidBy?: string | null;
+  cashierName?: string | null;
+  note?: string | null;
+  paidAt: string;
+}
+
 export interface Sale {
   id: string;
   items: SaleItem[];
@@ -237,6 +289,10 @@ export interface Sale {
   dueDate?: string;
   notes?: string;
   payments?: DebtPayment[];
+  saleStatus?: "completed" | "partially_returned" | "returned" | "cancelled";
+  returnedAmount?: number;
+  cancelledAt?: string | null;
+  cancelReason?: string | null;
 }
 
 export interface Customer {
@@ -259,6 +315,12 @@ export interface StoreSettings {
   phone?: string;
   managerName?: string;
   allowNegativeStock?: boolean;
+  allowCashierReturns?: boolean;
+  cashierRefundLimit?: number;
+  cashierDailyRefundLimit?: number;
+  cashierMaxReturnsPerSession?: number;
+  requireReturnReason?: boolean;
+  managerApprovalPinHash?: string | null;
   updatedAt?: string;
 }
 
@@ -321,6 +383,8 @@ export interface StoreState {
   batches: ProductBatch[];
   priceHistory: PriceHistoryEntry[];
   quotes: Quote[];
+  saleReturns?: SaleReturn[];
+  saleRefundPayouts?: SaleRefundPayout[];
 }
 
 // ─── Actions ─────────────────────────────────────────────────
@@ -367,6 +431,18 @@ export type Action =
         newStatus: "paid" | "partial";
         method: "cash" | "mobile_money" | "card";
         payment?: DebtPayment;
+      };
+    }
+  | {
+      type: "PROCESS_SALE_RETURN";
+      payload: SaleReturn;
+    }
+  | {
+      type: "SETTLE_DEFERRED_REFUND";
+      payload: {
+        payout: SaleRefundPayout;
+        newAmountRefunded: number;
+        newStatus: "completed" | "pending";
       };
     }
   | { type: "ADD_CUSTOMER"; payload: Customer }
@@ -566,6 +642,30 @@ export interface SessionStats {
   totalCollected: number;
   count: number;
   expectedCashInDrawer: number;
+  cashRefunds: number;
+  mmRefunds: number;
+  cardRefunds: number;
+  totalRefunds: number;
+  returnsCount: number;
+}
+
+export async function hashPinSha256(pin: string): Promise<string> {
+  const normalized = (pin || "").trim();
+  if (!normalized) return "";
+  if (typeof window !== "undefined" && window.crypto?.subtle) {
+    const data = new TextEncoder().encode(normalized);
+    const digest = await window.crypto.subtle.digest("SHA-256", data);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  // Fallback déterministe si WebCrypto indisponible (ex. contexte non-HTTPS local)
+  let h = 2166136261;
+  for (let i = 0; i < normalized.length; i++) {
+    h ^= normalized.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `fnv_${(h >>> 0).toString(16)}`;
 }
 
 export function getInitialCreditDeposit(s: Sale): {
@@ -609,7 +709,9 @@ export function getInitialCreditDeposit(s: Sale): {
 export function getSessionStats(
   session: CashSession | null,
   allSales: Sale[],
-  allSessions: CashSession[] = []
+  allSessions: CashSession[] = [],
+  allReturns: SaleReturn[] = [],
+  allPayouts: SaleRefundPayout[] = []
 ): SessionStats {
   const empty: SessionStats = {
     opening: 0,
@@ -625,6 +727,11 @@ export function getSessionStats(
     totalCollected: 0,
     count: 0,
     expectedCashInDrawer: 0,
+    cashRefunds: 0,
+    mmRefunds: 0,
+    cardRefunds: 0,
+    totalRefunds: 0,
+    returnsCount: 0,
   };
   if (!session || !session.openedAt) return empty;
 
@@ -708,12 +815,60 @@ export function getSessionStats(
     });
   });
 
+  // Déduction des remboursements immédiats & règlements différés effectués pendant cette session
+  let cashRefunds = 0;
+  let mmRefunds = 0;
+  let cardRefunds = 0;
+  let returnsCount = 0;
+
+  (allReturns || []).forEach((ret) => {
+    if (!ret) return;
+    const inSession =
+      (ret.sessionId && ret.sessionId === session.id) ||
+      (!ret.sessionId &&
+        ret.createdAt &&
+        new Date(ret.createdAt).getTime() >= sessionOpenedTime &&
+        new Date(ret.createdAt).getTime() <= sessionClosedTime);
+    if (!inSession) return;
+    returnsCount += 1;
+    if (ret.refundMode === "immediate" && ret.refundStatus === "completed") {
+      const amt = Number(ret.amountRefunded || ret.totalReturnAmount) || 0;
+      if (ret.refundMethod === "mobile_money") {
+        mmRefunds += amt;
+      } else if (ret.refundMethod === "card") {
+        cardRefunds += amt;
+      } else {
+        cashRefunds += amt;
+      }
+    }
+  });
+
+  (allPayouts || []).forEach((payout) => {
+    if (!payout) return;
+    const inSession =
+      (payout.sessionId && payout.sessionId === session.id) ||
+      (!payout.sessionId &&
+        payout.paidAt &&
+        new Date(payout.paidAt).getTime() >= sessionOpenedTime &&
+        new Date(payout.paidAt).getTime() <= sessionClosedTime);
+    if (!inSession) return;
+    const amt = Number(payout.amount) || 0;
+    if (payout.paymentMethod === "mobile_money") {
+      mmRefunds += amt;
+    } else if (payout.paymentMethod === "card") {
+      cardRefunds += amt;
+    } else {
+      cashRefunds += amt;
+    }
+  });
+
+  const totalRefunds = cashRefunds + mmRefunds + cardRefunds;
   const totalCash = cashSalesOnly + creditDeposits + debtRecoveriesCash;
   const totalMM = mmSales + debtRecoveriesMM;
   const totalCard = cardSales + debtRecoveriesCard;
   const opening = Number(session.openingAmount) || 0;
-  const expectedCashInDrawer = opening + totalCash;
-  const totalCollected = totalCash + totalMM + totalCard;
+  const expectedCashInDrawer = Math.max(0, opening + totalCash - cashRefunds);
+  const totalCollected = Math.max(0, totalCash + totalMM + totalCard - totalRefunds);
 
   return {
     opening,
@@ -729,6 +884,11 @@ export function getSessionStats(
     totalCollected,
     count: sessionSales.length,
     expectedCashInDrawer,
+    cashRefunds,
+    mmRefunds,
+    cardRefunds,
+    totalRefunds,
+    returnsCount,
   };
 }
 
@@ -802,7 +962,9 @@ export function applySaleStockAndBatchesFEFO(
 export function refreshSessionStatsInList(
   activeSession: CashSession | null,
   cashSessions: CashSession[],
-  sales: Sale[]
+  sales: Sale[],
+  saleReturns: SaleReturn[] = [],
+  saleRefundPayouts: SaleRefundPayout[] = []
 ): {
   activeCashSession: CashSession | null;
   cashSessions: CashSession[];
@@ -810,7 +972,13 @@ export function refreshSessionStatsInList(
   if (!activeSession) {
     return { activeCashSession: null, cashSessions };
   }
-  const stats = getSessionStats(activeSession, sales, cashSessions);
+  const stats = getSessionStats(
+    activeSession,
+    sales,
+    cashSessions,
+    saleReturns,
+    saleRefundPayouts
+  );
   const updatedActive: CashSession = {
     ...activeSession,
     totalCashSales: stats.cash,
@@ -1048,6 +1216,131 @@ export function storeReducer(state: StoreState, action: Action): StoreState {
       return {
         ...state,
         sales: updatedSales,
+        activeCashSession: nextActive,
+        cashSessions: nextSessions,
+      };
+    }
+
+    case "PROCESS_SALE_RETURN": {
+      const ret = action.payload;
+      const existingReturns = state.saleReturns || [];
+      if (existingReturns.some((r) => r.id === ret.id)) {
+        return state;
+      }
+      const nextReturns = [ret, ...existingReturns];
+
+      // 1. Mise à jour des stocks selon les 3 états (intact / damaged / unrecoverable)
+      const intactQtyByProd = new Map<string, number>();
+      const damagedQtyByProd = new Map<string, number>();
+      const intactQtyByBatch = new Map<string, number>();
+
+      for (const it of ret.items || []) {
+        if (!it.productId || it.productId === "custom-credit") continue;
+        const refQty = Number(it.quantityReference) || Number(it.quantity) * (Number(it.unitMultiplier) || 1);
+        if (it.condition === "intact") {
+          intactQtyByProd.set(it.productId, (intactQtyByProd.get(it.productId) || 0) + refQty);
+          if (it.batchId) {
+            intactQtyByBatch.set(it.batchId, (intactQtyByBatch.get(it.batchId) || 0) + refQty);
+          }
+        } else if (it.condition === "damaged") {
+          damagedQtyByProd.set(it.productId, (damagedQtyByProd.get(it.productId) || 0) + refQty);
+        }
+      }
+
+      const updatedProducts = state.products.map((p) => {
+        const addSellable = intactQtyByProd.get(p.id) || 0;
+        const addDefective = damagedQtyByProd.get(p.id) || 0;
+        if (!addSellable && !addDefective) return p;
+        return {
+          ...p,
+          stock: Math.round((p.stock + addSellable) * 1000) / 1000,
+          defectiveStock: Math.round(((p.defectiveStock || 0) + addDefective) * 1000) / 1000,
+        };
+      });
+
+      const updatedBatches = (state.batches || []).map((b) => {
+        const addQty = intactQtyByBatch.get(b.id) || 0;
+        if (!addQty) return b;
+        return {
+          ...b,
+          currentQuantity: Math.round((b.currentQuantity + addQty) * 1000) / 1000,
+        };
+      });
+
+      // 2. Mise à jour de la vente (immuable : on met à jour le statut et le montant retourné)
+      const updatedSales = state.sales.map((s) => {
+        if (s.id !== ret.saleId) return s;
+        const nextReturned = Math.min(s.total, (s.returnedAmount || 0) + ret.totalReturnAmount);
+        const nextStatus: Sale["saleStatus"] =
+          ret.returnType === "full_cancel"
+            ? "cancelled"
+            : nextReturned >= Math.max(0, s.total - 0.01)
+            ? "returned"
+            : "partially_returned";
+        const nextRemaining =
+          s.paymentMethod === "credit"
+            ? Math.max(0, (s.remainingAmount || 0) - ret.totalReturnAmount)
+            : s.remainingAmount;
+        return {
+          ...s,
+          saleStatus: nextStatus,
+          returnedAmount: nextReturned,
+          remainingAmount: nextRemaining,
+          paymentStatus:
+            s.paymentMethod === "credit" && (nextRemaining || 0) <= 0.01
+              ? ("paid" as const)
+              : s.paymentStatus,
+          cancelledAt: ret.returnType === "full_cancel" ? ret.createdAt : s.cancelledAt,
+          cancelReason: ret.returnType === "full_cancel" ? ret.reason : s.cancelReason,
+        };
+      });
+
+      const { activeCashSession: nextActive, cashSessions: nextSessions } =
+        refreshSessionStatsInList(
+          state.activeCashSession,
+          state.cashSessions,
+          updatedSales,
+          nextReturns,
+          state.saleRefundPayouts || []
+        );
+
+      return {
+        ...state,
+        products: updatedProducts,
+        batches: updatedBatches,
+        sales: updatedSales,
+        saleReturns: nextReturns,
+        activeCashSession: nextActive,
+        cashSessions: nextSessions,
+      };
+    }
+
+    case "SETTLE_DEFERRED_REFUND": {
+      const { payout, newAmountRefunded, newStatus } = action.payload;
+      const existingPayouts = state.saleRefundPayouts || [];
+      if (existingPayouts.some((p) => p.id === payout.id)) {
+        return state;
+      }
+      const nextPayouts = [payout, ...existingPayouts];
+      const nextReturns = (state.saleReturns || []).map((r) =>
+        r.id === payout.returnId
+          ? { ...r, amountRefunded: newAmountRefunded, refundStatus: newStatus }
+          : r
+      );
+
+      const { activeCashSession: nextActive, cashSessions: nextSessions } =
+        refreshSessionStatsInList(
+          state.activeCashSession,
+          state.cashSessions,
+          state.sales,
+          nextReturns,
+          nextPayouts
+        );
+
+      return {
+        ...state,
+        saleReturns: nextReturns,
+        saleRefundPayouts: nextPayouts,
         activeCashSession: nextActive,
         cashSessions: nextSessions,
       };
@@ -1617,6 +1910,35 @@ export interface StoreContextType {
     dueDate?: string;
     notes?: string;
   }) => Promise<Sale>;
+  saleReturns: SaleReturn[];
+  saleRefundPayouts: SaleRefundPayout[];
+  processSaleReturn: (params: {
+    saleId: string;
+    returnType: "full_cancel" | "partial_return";
+    reason: string;
+    refundMode: "immediate" | "deferred";
+    refundMethod?: "cash" | "mobile_money" | "card";
+    items: Array<{
+      saleItemId: string;
+      productId: string;
+      productName: string;
+      quantity: number;
+      unitName?: string;
+      unitMultiplier?: number;
+      unitPrice: number;
+      totalRefund: number;
+      condition: ReturnItemCondition;
+      batchId?: string | null;
+    }>;
+    managerApproved?: boolean;
+    managerPin?: string;
+  }) => Promise<SaleReturn>;
+  settleDeferredRefund: (params: {
+    returnId: string;
+    amount: number;
+    paymentMethod: "cash" | "mobile_money" | "card";
+    note?: string;
+  }) => Promise<SaleRefundPayout | null>;
 }
 
 const StoreContext = createContext<StoreContextType | undefined>(undefined);
@@ -3034,6 +3356,232 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return paymentRecord;
   };
 
+  const processSaleReturn = async (params: {
+    saleId: string;
+    returnType: "full_cancel" | "partial_return";
+    reason: string;
+    refundMode: "immediate" | "deferred";
+    refundMethod?: "cash" | "mobile_money" | "card";
+    items: Array<{
+      saleItemId: string;
+      productId: string;
+      productName: string;
+      quantity: number;
+      unitName?: string;
+      unitMultiplier?: number;
+      unitPrice: number;
+      totalRefund: number;
+      condition: ReturnItemCondition;
+      batchId?: string | null;
+    }>;
+    managerApproved?: boolean;
+    managerPin?: string;
+  }): Promise<SaleReturn> => {
+    const uid = userRef.current?.id || "";
+    const sid = activeStoreRef.current?.id || "";
+    const now = new Date().toISOString();
+    const trimmedReason = (params.reason || "").trim();
+    if (trimmedReason.length < 3) {
+      throw new Error("Une justification détaillée (minimum 3 caractères) est obligatoire.");
+    }
+
+    const sale = stateRef.current.sales.find((s) => s.id === params.saleId);
+    if (!sale) {
+      throw new Error("Vente introuvable.");
+    }
+    if (sale.saleStatus === "cancelled" || sale.saleStatus === "returned") {
+      throw new Error("Cette vente a déjà été annulée ou intégralement retournée.");
+    }
+
+    const rawTotal = params.items.reduce((sum, it) => sum + (Number(it.totalRefund) || 0), 0);
+    const maxReturnable = Math.max(0, sale.total - (sale.returnedAmount || 0));
+    const totalReturnAmount = Math.min(rawTotal, maxReturnable);
+    if (totalReturnAmount <= 0 && params.items.length === 0) {
+      throw new Error("Aucun article à retourner.");
+    }
+
+    let pinHash: string | null = null;
+    let isManagerPinValid = false;
+    if (params.managerPin && stateRef.current.settings.managerApprovalPinHash) {
+      pinHash = await hashPinSha256(params.managerPin);
+      isManagerPinValid = pinHash === stateRef.current.settings.managerApprovalPinHash;
+      if (!isManagerPinValid) {
+        throw new Error("Code PIN Gérant incorrect.");
+      }
+    }
+
+    const isAdminOrPin = effectiveRoleRef.current === "admin" || isManagerPinValid;
+    const settingsObj = stateRef.current.settings;
+    const activeSessionId = stateRef.current.activeCashSession?.id || null;
+
+    if (!isAdminOrPin) {
+      if (!settingsObj.allowCashierReturns) {
+        throw new Error("Les retours et annulations par les caissiers ne sont pas activés.");
+      }
+      if (sale.sessionId && activeSessionId && sale.sessionId !== activeSessionId) {
+        throw new Error("Un caissier ne peut annuler que les ventes de sa session de caisse en cours.");
+      }
+      if (params.items.some((it) => it.condition === "damaged" || it.condition === "unrecoverable")) {
+        throw new Error("Déclarer un article endommagé ou non récupérable exige le Code PIN Gérant.");
+      }
+      const opLimit = Number(settingsObj.cashierRefundLimit) || 0;
+      if (opLimit > 0 && totalReturnAmount > opLimit) {
+        throw new Error(`Le montant dépasse le plafond caissier (${opLimit.toLocaleString("fr-FR")}). Code PIN Gérant requis.`);
+      }
+      if (activeSessionId) {
+        const sessionReturns = (stateRef.current.saleReturns || []).filter(
+          (r) => r.sessionId === activeSessionId
+        );
+        const maxCount = Number(settingsObj.cashierMaxReturnsPerSession) || 3;
+        if (maxCount > 0 && sessionReturns.length >= maxCount) {
+          throw new Error(`Limite de ${maxCount} retours par session atteinte. Code PIN Gérant requis.`);
+        }
+        const dailyLimit = Number(settingsObj.cashierDailyRefundLimit) || 0;
+        const sessionSum = sessionReturns.reduce((s, r) => s + r.totalReturnAmount, 0);
+        if (dailyLimit > 0 && sessionSum + totalReturnAmount > dailyLimit) {
+          throw new Error("Plafond cumulé de remboursements de la session dépassé. Code PIN Gérant requis.");
+        }
+      }
+    }
+
+    const returnId = generateClientUUID();
+    const resolvedCashierName =
+      stateRef.current.activeCashSession?.cashierName ||
+      stateRef.current.settings.managerName ||
+      "Caissier";
+
+    const mappedItems: SaleReturnItem[] = params.items.map((it) => ({
+      id: generateClientUUID(),
+      returnId,
+      saleItemId: it.saleItemId,
+      productId: it.productId,
+      productName: it.productName,
+      quantity: it.quantity,
+      unitName: it.unitName || "Unité",
+      unitMultiplier: it.unitMultiplier || 1,
+      quantityReference: Math.round(it.quantity * (it.unitMultiplier || 1) * 1000) / 1000,
+      unitPrice: it.unitPrice,
+      totalRefund: it.totalRefund,
+      condition: it.condition,
+      batchId: it.batchId || null,
+    }));
+
+    const saleReturn: SaleReturn = {
+      id: returnId,
+      storeId: sid,
+      saleId: params.saleId,
+      returnType: params.returnType,
+      totalReturnAmount,
+      reason: trimmedReason,
+      refundMode: params.refundMode,
+      refundMethod: params.refundMode === "immediate" ? params.refundMethod || "cash" : null,
+      refundStatus: params.refundMode === "deferred" && totalReturnAmount > 0 ? "pending" : "completed",
+      amountRefunded: params.refundMode === "deferred" && totalReturnAmount > 0 ? 0 : totalReturnAmount,
+      sessionId: activeSessionId,
+      createdBy: uid || null,
+      cashierName: resolvedCashierName,
+      managerApproved: isAdminOrPin,
+      createdAt: now,
+      updatedAt: now,
+      items: mappedItems,
+    };
+
+    dispatchBase({
+      type: "PROCESS_SALE_RETURN",
+      payload: saleReturn,
+    });
+
+    if (uid && sid) {
+      await enqueueOutboxOperation({
+        id: `ret:${returnId}`,
+        idempotencyKey: returnId,
+        userId: uid,
+        storeId: sid,
+        opType: "PROCESS_SALE_RETURN",
+        entityType: "sale_return",
+        entityId: returnId,
+        payload: {
+          ...saleReturn,
+          managerPinHash: pinHash,
+        },
+        createdAt: now,
+      });
+
+      await refreshOutbox();
+      if (networkHealthRef.current.isReachable && !sessionExpiredRef.current) {
+        void runSyncCycle({ forceAll: false, reason: "sale_return" });
+      }
+    }
+
+    return saleReturn;
+  };
+
+  const settleDeferredRefund = async (params: {
+    returnId: string;
+    amount: number;
+    paymentMethod: "cash" | "mobile_money" | "card";
+    note?: string;
+  }): Promise<SaleRefundPayout | null> => {
+    const ret = (stateRef.current.saleReturns || []).find((r) => r.id === params.returnId);
+    if (!ret) return null;
+
+    const remainingDue = Math.max(0, ret.totalReturnAmount - (ret.amountRefunded || 0));
+    const applied = Math.min(Math.max(0, params.amount), remainingDue);
+    if (applied <= 0) return null;
+
+    const now = new Date().toISOString();
+    const payoutId = generateClientUUID();
+    const uid = userRef.current?.id || "";
+    const sid = activeStoreRef.current?.id || "";
+    const resolvedCashierName =
+      stateRef.current.activeCashSession?.cashierName ||
+      stateRef.current.settings.managerName ||
+      "Gérant";
+
+    const payout: SaleRefundPayout = {
+      id: payoutId,
+      storeId: sid,
+      returnId: params.returnId,
+      amount: applied,
+      paymentMethod: params.paymentMethod,
+      sessionId: stateRef.current.activeCashSession?.id || null,
+      paidBy: uid || null,
+      cashierName: resolvedCashierName,
+      note: params.note || null,
+      paidAt: now,
+    };
+
+    const newAmountRefunded = (ret.amountRefunded || 0) + applied;
+    const newStatus: "completed" | "pending" =
+      newAmountRefunded >= ret.totalReturnAmount - 0.01 ? "completed" : "pending";
+
+    dispatchBase({
+      type: "SETTLE_DEFERRED_REFUND",
+      payload: { payout, newAmountRefunded, newStatus },
+    });
+
+    if (uid && sid) {
+      await enqueueOutboxOperation({
+        id: `payout:${payoutId}`,
+        idempotencyKey: payoutId,
+        userId: uid,
+        storeId: sid,
+        opType: "SETTLE_DEFERRED_REFUND",
+        entityType: "sale_refund_payout",
+        entityId: payoutId,
+        payload: payout,
+        createdAt: now,
+      });
+
+      await refreshOutbox();
+      if (networkHealthRef.current.isReachable && !sessionExpiredRef.current) {
+        void runSyncCycle({ forceAll: false, reason: "refund_payout" });
+      }
+    }
+
+    return payout;
+  };
+
   const createDirectDebt = async (data: {
     customerName: string;
     customerPhone?: string;
@@ -3536,7 +4084,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [state.sales]);
 
   const totalRevenue = useMemo(
-    () => uniqueSales.reduce((sum, s) => sum + (s?.total || 0), 0),
+    () =>
+      uniqueSales.reduce(
+        (sum, s) => sum + Math.max(0, (s?.total || 0) - (s?.returnedAmount || 0)),
+        0
+      ),
     [uniqueSales]
   );
 
@@ -3547,7 +4099,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [uniqueSales, today]
   );
   const todayRevenue = useMemo(
-    () => todaySales.reduce((sum, s) => sum + (s?.total || 0), 0),
+    () =>
+      todaySales.reduce(
+        (sum, s) => sum + Math.max(0, (s?.total || 0) - (s?.returnedAmount || 0)),
+        0
+      ),
     [todaySales]
   );
   const totalOrders = uniqueSales.length;
@@ -3776,9 +4332,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return getSessionStats(
       state.activeCashSession,
       state.sales || [],
-      state.cashSessions || []
+      state.cashSessions || [],
+      state.saleReturns || [],
+      state.saleRefundPayouts || []
     );
-  }, [state.activeCashSession, state.sales, state.cashSessions]);
+  }, [
+    state.activeCashSession,
+    state.sales,
+    state.cashSessions,
+    state.saleReturns,
+    state.saleRefundPayouts,
+  ]);
 
   return (
     <StoreContext.Provider
@@ -3854,6 +4418,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         lastClosedCashSession,
         recordDebtPayment,
         createDirectDebt,
+        saleReturns: state.saleReturns || [],
+        saleRefundPayouts: state.saleRefundPayouts || [],
+        processSaleReturn,
+        settleDeferredRefund,
       }}
     >
       {children}

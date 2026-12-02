@@ -29,6 +29,8 @@ const OP_LABELS: Record<OutboxOperationType, string> = {
   COMPLETE_SALE: "Vente POS",
   CONVERT_QUOTE_TO_SALE: "Conversion devis en vente",
   RECORD_DEBT_PAYMENT: "Encaissement créance client",
+  PROCESS_SALE_RETURN: "Retour / Annulation de vente",
+  SETTLE_DEFERRED_REFUND: "Règlement remboursement différé",
   ADD_CUSTOMER: "Ajout client",
   ADD_PRODUCT: "Création produit",
   UPDATE_PRODUCT: "Modification produit",

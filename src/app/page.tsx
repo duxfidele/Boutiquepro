@@ -3,8 +3,9 @@
 import React, { useState, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useStore } from "@/context/StoreContext";
+import { type Sale, useStore } from "@/context/StoreContext";
 import { useAuth } from "@/context/AuthContext";
+import SaleReturnModal from "@/components/sales/SaleReturnModal";
 import {
   TrendingUp,
   ShoppingBag,
@@ -31,6 +32,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Calendar,
+  RotateCcw,
 } from "lucide-react";
 import { ProductAvatar } from "@/components/ui/ProductAvatar";
 import {
@@ -94,7 +96,10 @@ export default function Dashboard() {
     currentSessionSales,
     failedOfflineSales,
     retryFailedSale,
+    saleReturns,
+    settleDeferredRefund,
   } = useStore();
+  const [selectedSaleForReturn, setSelectedSaleForReturn] = useState<Sale | null>(null);
 
   const expiryAlerts = useMemo(() => {
     const now = new Date();
@@ -942,11 +947,30 @@ export default function Dashboard() {
                       {paymentLabels[sale.paymentMethod] || "Paiement"}
                     </p>
                   </div>
-                  <div className="text-right">
-                    <p className="text-sm font-black whitespace-nowrap">{formatPrice(sale.total)}</p>
+                  <div className="text-right flex flex-col items-end gap-1">
+                    <p className="text-sm font-black whitespace-nowrap">
+                      {formatPrice(Math.max(0, sale.total - (sale.returnedAmount || 0)))}
+                    </p>
+                    {(sale.returnedAmount || 0) > 0 && (
+                      <p className="text-[10px] text-rose-500 font-semibold">
+                        Retourné : -{formatPrice(sale.returnedAmount || 0)}
+                      </p>
+                    )}
                     {isCredit && !isSold && (
                       <p className="text-[10px] text-rose-500 font-semibold">Reste: {formatPrice(remaining)}</p>
                     )}
+                    {(role === "admin" || state.settings.allowCashierReturns) &&
+                      sale.saleStatus !== "cancelled" &&
+                      sale.saleStatus !== "returned" && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSaleForReturn(sale)}
+                          className="mt-0.5 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-[10px] font-bold transition-colors"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Retour
+                        </button>
+                      )}
                   </div>
                 </div>
               );
@@ -1016,6 +1040,76 @@ export default function Dashboard() {
             </div>
           )}
 
+          {/* Suivi Anti-Fraude : Retours, Annulations & Remboursements différés (Admin) */}
+          {role === "admin" && saleReturns.length > 0 && (
+            <div className="rounded-2xl border border-rose-500/25 bg-rose-500/5 p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <RotateCcw className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                  <h2 className="text-sm font-bold text-rose-700 dark:text-rose-300">
+                    Retours & Annulations ({saleReturns.length})
+                  </h2>
+                </div>
+              </div>
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                {saleReturns.slice(0, 6).map((ret) => {
+                  const hasDamaged = (ret.items || []).some(
+                    (it) => it.condition === "damaged" || it.condition === "unrecoverable"
+                  );
+                  const pendingDue = Math.max(0, ret.totalReturnAmount - (ret.amountRefunded || 0));
+                  return (
+                    <div
+                      key={ret.id}
+                      className="rounded-xl border border-border/60 bg-card/80 p-3 text-xs space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-foreground">
+                          {ret.returnType === "full_cancel" ? "Annulation totale" : "Retour partiel"} •{" "}
+                          {formatPrice(ret.totalReturnAmount)}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            ret.refundStatus === "pending"
+                              ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                              : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                          }`}
+                        >
+                          {ret.refundStatus === "pending" ? `Dû : ${formatPrice(pendingDue)}` : "Remboursé"}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        Par <span className="font-semibold text-foreground">{ret.cashierName || "Opérateur"}</span> •{" "}
+                        {new Date(ret.createdAt).toLocaleString("fr-FR", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}
+                      </p>
+                      <p className="text-[11px] italic text-foreground/80">Motif : {ret.reason}</p>
+                      {hasDamaged && (
+                        <p className="text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                          ⚠ Contient article(s) endommagé(s) ou irrécupérable(s) — contrôle physique recommandé
+                        </p>
+                      )}
+                      {ret.refundStatus === "pending" && pendingDue > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            settleDeferredRefund({
+                              returnId: ret.id,
+                              amount: pendingDue,
+                              paymentMethod: "cash",
+                              note: "Règlement remboursement différé",
+                            })
+                          }
+                          className="w-full mt-1 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold transition-colors"
+                        >
+                          Régler en espèces ({formatPrice(pendingDue)})
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Low Stock Alerts */}
           {lowStockProducts.length > 0 && (
             <div className="rounded-2xl border border-destructive/20 bg-destructive/5 p-6">
@@ -1046,6 +1140,12 @@ export default function Dashboard() {
           )}
         </div>
       </div>
+
+      <SaleReturnModal
+        sale={selectedSaleForReturn}
+        isOpen={Boolean(selectedSaleForReturn)}
+        onClose={() => setSelectedSaleForReturn(null)}
+      />
     </div>
   );
 }

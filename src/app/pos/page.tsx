@@ -38,9 +38,11 @@ import {
   CloudOff,
   Zap,
   MessageCircle,
+  RotateCcw,
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import SubscriptionModal from "@/components/subscription/SubscriptionModal";
+import SaleReturnModal from "@/components/sales/SaleReturnModal";
 import { exportElementToPdf } from "@/lib/pdf";
 import { supabase } from "@/lib/supabase";
 import { WhatsAppModal } from "@/components/ui/WhatsAppModal";
@@ -150,6 +152,8 @@ export default function POSPage() {
   }, [role, activeCashSession]);
   const [showCloseModal, setShowCloseModal] = useState(false);
   const [showRapportXModal, setShowRapportXModal] = useState(false);
+  const [showReturnsDrawerModal, setShowReturnsDrawerModal] = useState(false);
+  const [selectedSaleForReturn, setSelectedSaleForReturn] = useState<Sale | null>(null);
   const [showRapportZModal, setShowRapportZModal] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showDueDebtsModal, setShowDueDebtsModal] = useState(false);
@@ -578,13 +582,25 @@ export default function POSPage() {
   }, [activeCashSession, state?.sales, cashSessions]);
 
   const currentSessionStats = useMemo(() => {
-    return getSessionStats(activeCashSession, state?.sales || [], cashSessions || []);
-  }, [activeCashSession, state?.sales, cashSessions]);
+    return getSessionStats(
+      activeCashSession,
+      state?.sales || [],
+      cashSessions || [],
+      state?.saleReturns || [],
+      state?.saleRefundPayouts || []
+    );
+  }, [activeCashSession, state?.sales, cashSessions, state?.saleReturns, state?.saleRefundPayouts]);
 
   const selectedZStats = useMemo(() => {
     if (!selectedZSession) return null;
-    return getSessionStats(selectedZSession, state?.sales || [], cashSessions || []);
-  }, [selectedZSession, state?.sales, cashSessions]);
+    return getSessionStats(
+      selectedZSession,
+      state?.sales || [],
+      cashSessions || [],
+      state?.saleReturns || [],
+      state?.saleRefundPayouts || []
+    );
+  }, [selectedZSession, state?.sales, cashSessions, state?.saleReturns, state?.saleRefundPayouts]);
 
   const calculatedDifference = useMemo(() => {
     if (!activeCashSession || closingAmountInput === "") return 0;
@@ -718,6 +734,18 @@ export default function POSPage() {
             <History className="h-3.5 w-3.5" />
             Historique Z
           </button>
+
+          {(role === "admin" || state.settings.allowCashierReturns) && (
+            <button
+              type="button"
+              onClick={() => setShowReturnsDrawerModal(true)}
+              className="px-3 py-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-bold text-rose-700 dark:text-rose-300 flex items-center gap-1.5 transition-colors"
+              title="Retours, annulations et remboursements"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Retours
+            </button>
+          )}
 
           {role === "cashier" && (
             <button
@@ -2396,6 +2424,12 @@ export default function POSPage() {
                     <span className="font-bold">{formatPrice(selectedZStats.totalCollected)}</span>
                   </div>
                 )}
+                {selectedZStats && selectedZStats.totalRefunds > 0 && (
+                  <div className="flex justify-between text-[10px] text-rose-700 font-bold">
+                    <span>Remboursements / Retours ({selectedZStats.returnsCount}) :</span>
+                    <span>-{formatPrice(selectedZStats.totalRefunds)}</span>
+                  </div>
+                )}
               </div>
 
               {/* Rapprochement de caisse */}
@@ -2558,6 +2592,12 @@ export default function POSPage() {
                 <div className="flex justify-between text-purple-600 dark:text-purple-400 text-xs">
                   <span>Ventes à Crédit (Total facturé) :</span>
                   <span className="font-semibold">{formatPrice(currentSessionStats.creditTotal)}</span>
+                </div>
+              )}
+              {currentSessionStats.totalRefunds > 0 && (
+                <div className="flex justify-between text-rose-600 dark:text-rose-400 text-xs font-bold">
+                  <span>Remboursements effectués ({currentSessionStats.returnsCount}) :</span>
+                  <span>-{formatPrice(currentSessionStats.totalRefunds)}</span>
                 </div>
               )}
               <div className="pt-2 border-t border-border/40 flex justify-between font-bold text-sm">
@@ -2814,6 +2854,96 @@ export default function POSPage() {
       <SyncCenterModal
         isOpen={showSyncCenter}
         onClose={() => setShowSyncCenter(false)}
+      />
+
+      {/* Modal Ventes & Retours rapides */}
+      {showReturnsDrawerModal && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs p-0 sm:p-4 animate-fade-in">
+          <div className="w-full sm:max-w-xl max-h-[88vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl bg-card border border-border shadow-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <div>
+                <h3 className="text-base font-bold text-foreground">
+                  Ventes récentes & Retours
+                </h3>
+                <p className="text-xs text-muted-foreground">
+                  {role === "admin"
+                    ? "Toutes les ventes récentes de la boutique"
+                    : "Ventes de votre session de caisse en cours"}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowReturnsDrawerModal(false)}
+                className="p-2 rounded-xl hover:bg-secondary text-muted-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
+              {(state.sales || [])
+                .filter((s) => {
+                  if (role === "admin") return true;
+                  if (!activeCashSession) return false;
+                  return s.sessionId === activeCashSession.id;
+                })
+                .slice(0, 20)
+                .map((s) => {
+                  const isBlocked = s.saleStatus === "cancelled" || s.saleStatus === "returned";
+                  return (
+                    <div
+                      key={s.id}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-border bg-secondary/20 p-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-bold text-foreground truncate">
+                            #{s.id.slice(0, 8)} • {s.customerName || "Client comptant"}
+                          </span>
+                          {s.saleStatus && s.saleStatus !== "completed" && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-600">
+                              {s.saleStatus === "cancelled"
+                                ? "Annulée"
+                                : s.saleStatus === "returned"
+                                ? "Retournée"
+                                : "Retour partiel"}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">
+                          {new Date(s.createdAt).toLocaleString("fr-FR")} •{" "}
+                          <span className="font-bold text-foreground">{formatPrice(s.total)}</span>
+                          {(s.returnedAmount || 0) > 0 && (
+                            <span className="text-rose-600 ml-1">
+                              (-{formatPrice(s.returnedAmount || 0)})
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isBlocked}
+                        onClick={() => {
+                          setShowReturnsDrawerModal(false);
+                          setSelectedSaleForReturn(s);
+                        }}
+                        className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white text-xs font-bold shrink-0 min-h-[40px]"
+                      >
+                        {isBlocked ? "Clôturée" : "Retour"}
+                      </button>
+                    </div>
+                  );
+                })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Retour / Annulation */}
+      <SaleReturnModal
+        sale={selectedSaleForReturn}
+        isOpen={Boolean(selectedSaleForReturn)}
+        onClose={() => setSelectedSaleForReturn(null)}
       />
     </div>
   );
